@@ -75,3 +75,7 @@ Check the **HOME button indicator LED** (not the decorative front RGB strip) to 
 * **Force 2.4 GHz Dongle Mode:** Hold `HOME` for 5 seconds to power off, then hold `Y + HOME` until the indicator flashes blue and settles on solid blue.
 * **Switch Back from Switch Mode (`057e:2009`) to XInput:** Hold `START + BACK` until the controller vibrates.
 * **Exit E-Sport Mode (if buttons type keyboard keys):** Hold `MODE + START` for 2 seconds.
+
+## AI Disclosure
+
+I used Gemini to resolve this issue and create an automated script to fix the issue.
