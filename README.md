@@ -1,64 +1,77 @@
-# ZD Ultimate Legend 2.4 GHz Dongle Fix for Linux & SteamOS
+# zdul-linux
 
-An automated installer that fixes the **ZD Ultimate Legend** 2.4 GHz wireless dongle in XInput mode on Linux and SteamOS.
+Linux 2.4 GHz wireless dongle wake and auto-bind fix for the **ZD Ultimate Legend** controller.
 
 ## The Problem
 
-In default 2.4 GHz XInput mode, the ZD Ultimate Legend dongle spoofs a wired Xbox 360 controller (`045e:028e`). Linux and Steam detect the receiver, but it stays silent and registers zero inputs until it receives a specific 4-byte USB control transfer (`0xC0, 0x01, 0x0000, 0x0000, 4`).
+When connected via its 2.4 GHz USB dongle on Linux, the ZD Ultimate Legend receiver can exhibit two issues:
 
-## How This Fix Works
+1. **Silent Input After Connect / Wake / Reboot:** The dongle enumerates and powers on, and the controller pairs (solid blue HOME LED), but no stick or button events reach `/dev/input/js*` or Steam until a 4-byte vendor USB control packet is sent to wake the receiver.
+2. **Alternating USB Vendor/Product IDs:** Depending on power state or mode toggles, the dongle can enumerate as either `045e:028e` (Microsoft Xbox 360 Controller) or `11c0:5505` (Betop XBOX 360 For Windows Controller). Stock Linux kernels bind `045e:028e` to `xpad` automatically, but `11c0:5505` is not in the built-in `xpad` device table and remains unbound unless registered via `new_id`.
 
-* **Zero performance overhead:** A tiny Python script runs for a few milliseconds when the dongle connects or the system wakes from sleep, sends the 4-byte wake packet, and immediately exits. All controller inputs then flow natively through the Linux `xpad` kernel driver at full polling rate with analog triggers intact.
-* **Automatic hotplug & suspend support:** Uses a `udev` rule paired with a `systemd` oneshot service (including a 1-second delay to avoid `xpad` initialization race conditions) so the dongle wakes automatically on boot, hotplug, and resume from sleep/hibernate.
+## How It Works
+
+Instead of hardcoding specific USB IDs, the installer configures a `udev` rule and `systemd` oneshot service that match any **Xbox 360 XInput interface** (`bInterfaceClass=ff`, `bInterfaceSubClass=5d`, `bInterfaceProtocol=01`):
+
+* **Dynamic XInput Discovery:** Scans `/sys/bus/usb/devices/` for any `ff/5d/01` interface, automatically catching `045e:028e`, `11c0:5505`, or any future XInput ID the dongle uses.
+* **Automatic `xpad` Binding:** If a discovered `ff/5d/01` interface has no driver bound, the helper loads `xpad` and writes its `VID PID` to `/sys/bus/usb/drivers/xpad/new_id`.
+* **Dongle Wake Packet:** Sends the 4-byte vendor control transfer (`ctrl_transfer(0xC0, 0x01, 0x0000, 0x0000, 4)`) so wireless inputs immediately flow to `xpad` and Steam.
+* **Full Lifecycle Coverage:** Triggers automatically on cold boot and warm reboots (`multi-user.target`), USB hotplug (`udev`), and resume from suspend/hibernate/hybrid-sleep.
 
 ## Supported Distributions
 
-* **SteamOS** — Leaves the read-only root filesystem untouched, installs `pyusb` in a local `venv` on the persistent partition (`/opt/zd-legend-wake` with fallback to `~/.local/share/zd-legend-wake`), and registers `/etc/atomic-update.conf.d/zd-legend-wake.conf` so OS updates preserve the `udev` rule and `systemd` unit.
-* **CachyOS / Arch Linux** (and Arch derivatives) — Installs `python-pyusb` via `pacman`.
-* **Fedora** (and RHEL derivatives) — Installs `python3-pyusb` via `dnf` and restores SELinux labels.
-* **Ubuntu / Debian** (and Debian derivatives) — Installs `python3-usb` via `apt`.
+* **Fedora / RHEL** (`python3-pyusb` via `dnf`, automatic SELinux context restore)
+* **Ubuntu / Debian** (`python3-usb` via `apt`)
+* **Arch / CachyOS** (`python-pyusb` via `pacman`)
+* **SteamOS** (creates a self-contained `pyusb` venv in `/opt/zd-legend-wake` and registers `/etc/atomic-update.conf.d/zd-legend-wake.conf` so the service survives A/B OS updates)
 
 ## Installation
 
-1. Clone this repository or download `install-zd-legend-fix.sh`.
-2. Run the installer with `sudo bash`:
-
 ```bash
+git clone [https://github.com/jakwgrav/zdul-linux.git](https://github.com/jakwgrav/zdul-linux.git)
+cd zdul-linux
 sudo bash install-zd-legend-fix.sh
 ```
 
-*(On SteamOS, switch to **Desktop Mode**, open **Konsole**, and set a `sudo` password with `passwd` if you haven't already.)*
+### Verify Installation
 
-## Usage & Verification
-
-1. Plug in the 2.4 GHz dongle.
-2. Power on the controller in 2.4 GHz mode by holding **`Y + HOME`** until the LED flashes blue and settles on **solid blue**.
-3. Unplug and replug the dongle—inputs should register in Steam after ~1 second.
-
-You can also check the service status manually:
+Check the service status and confirm the controller registers as an Xbox 360 pad:
 
 ```bash
 systemctl status zd-legend-wake.service --no-pager
+grep . /sys/class/input/js*/device/name
 ```
 
-## Troubleshooting
-
-* **Controller connects (solid blue) but still no input:**
-  Verify the dongle is presenting as `045e:028e`:
-  ```bash
-  lsusb | grep 045e:028e
-  ```
-  Then trigger the service manually:
-  ```bash
-  sudo systemctl start zd-legend-wake.service
-  ```
-* **Left stick won't navigate Steam Big Picture Mode:**
-  Open Steam **Settings > Controller > Test Device Inputs** and check if the stick reaches 100% left/right. If not, recalibrate the sticks on the controller (**`D-Pad Up + HOME + A`**, then rotate both sticks in full circles) or via the ZD Game App.
+You should see `Microsoft X-Box 360 pad` (when enumerated as `045e:028e`) or `Generic X-Box pad` (when enumerated as `11c0:5505`).
 
 ## Uninstall
 
-To cleanly remove the script, virtual environment (if any), `udev` rule, `systemd` service, and SteamOS keep-list:
+To cleanly remove the systemd unit, udev rule, helper script, and SteamOS persistence files:
 
 ```bash
 sudo bash install-zd-legend-fix.sh --uninstall
-```# ZDUL-linux
+```
+
+## Enabling 1000 Hz Wireless Polling
+
+Linux's `xpad` driver already polls the 2.4 GHz dongle at **1000 Hz** (`bInterval=1` / `1.00 ms`), but the controller's onboard profile defaults to **500 Hz** out of the box:
+
+1. Connect the controller to the **ZD mobile app**.
+2. Open your active profile settings and change **Report Rate / Polling Rate** from `500 Hz` to **`1000 Hz`**.
+3. Save the profile. The setting is stored in the controller's onboard flash and persists across reboots, dongle replugs, and OS switches without any changes to the Linux script.
+
+*(Note: Report rate is stored per profile slot on the controller—if you switch profile slots or factory-reset the controller, re-enable 1000 Hz on that profile.)*
+
+## Controller Mode Reference
+
+Check the **HOME button indicator LED** (not the decorative front RGB strip) to confirm the active wireless mode:
+
+* **Solid Blue:** Connected in 2.4 GHz Receiver or Wired XInput mode.
+* **Solid Green:** Connected in Bluetooth mode.
+* **Solid Red:** Connected in Nintendo Switch Pro mode (`057e:2009`).
+
+### Quick Mode Shortcuts
+
+* **Force 2.4 GHz Dongle Mode:** Hold `HOME` for 5 seconds to power off, then hold `Y + HOME` until the indicator flashes blue and settles on solid blue.
+* **Switch Back from Switch Mode (`057e:2009`) to XInput:** Hold `START + BACK` until the controller vibrates.
+* **Exit E-Sport Mode (if buttons type keyboard keys):** Hold `MODE + START` for 2 seconds.
