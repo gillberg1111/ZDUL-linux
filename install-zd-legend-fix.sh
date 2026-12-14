@@ -116,17 +116,72 @@ esac
 # Verify pyusb imports cleanly before writing system units
 "${PYTHON_BIN}" -c "import usb.core"
 
-# Write wake script
+# Write dynamic XInput (ff/5d/01) bind + wake script
 mkdir -p "$(dirname "${WAKE_SCRIPT}")"
 cat << 'EOF' > "${WAKE_SCRIPT}"
 #!/usr/bin/env python3
+import glob
+import os
+import shutil
+import subprocess
+import time
 import usb.core
 
-for dev in usb.core.find(find_all=True, idVendor=0x045E, idProduct=0x028E):
+
+def find_modprobe():
+    for candidate in (shutil.which("modprobe"), "/usr/sbin/modprobe", "/sbin/modprobe"):
+        if candidate and os.path.exists(candidate):
+            return candidate
+    return "modprobe"
+
+
+def read_sysfs(path):
     try:
-        dev.ctrl_transfer(0xC0, 0x01, 0x0000, 0x0000, 4)
-    except usb.core.USBError:
-        pass
+        with open(path, "r") as f:
+            return f.read().strip().lower()
+    except OSError:
+        return ""
+
+
+def discover_xinput_devices():
+    """Return {(vid, pid): needs_bind} for all USB XInput (ff/5d/01) interfaces."""
+    found = {}
+    for intf_dir in glob.glob("/sys/bus/usb/devices/*:*"):
+        if (
+            read_sysfs(os.path.join(intf_dir, "bInterfaceClass")) == "ff"
+            and read_sysfs(os.path.join(intf_dir, "bInterfaceSubClass")) == "5d"
+            and read_sysfs(os.path.join(intf_dir, "bInterfaceProtocol")) == "01"
+        ):
+            dev_dir = os.path.dirname(os.path.realpath(intf_dir))
+            vid_hex = read_sysfs(os.path.join(dev_dir, "idVendor"))
+            pid_hex = read_sysfs(os.path.join(dev_dir, "idProduct"))
+            if not (vid_hex and pid_hex):
+                continue
+            key = (int(vid_hex, 16), int(pid_hex, 16))
+            unbound = not os.path.exists(os.path.join(intf_dir, "driver"))
+            found[key] = found.get(key, False) or unbound
+    return found
+
+
+devices = discover_xinput_devices()
+unbound = [(vid, pid) for (vid, pid), needs_bind in devices.items() if needs_bind]
+
+if unbound:
+    subprocess.run([find_modprobe(), "xpad"], check=False)
+    for vid, pid in unbound:
+        try:
+            with open("/sys/bus/usb/drivers/xpad/new_id", "w") as f:
+                f.write(f"{vid:04x} {pid:04x}\n")
+        except OSError:
+            pass
+    time.sleep(0.5)
+
+for vid, pid in devices:
+    for dev in usb.core.find(find_all=True, idVendor=vid, idProduct=pid):
+        try:
+            dev.ctrl_transfer(0xC0, 0x01, 0x0000, 0x0000, 4)
+        except usb.core.USBError:
+            pass
 EOF
 chmod 0755 "${WAKE_SCRIPT}"
 
@@ -135,11 +190,11 @@ if command -v restorecon >/dev/null 2>&1; then
     restorecon -F "${WAKE_SCRIPT}" 2>/dev/null || true
 fi
 
-# Write systemd service (handles udev hotplug + wake from suspend/hibernate)
+# Write systemd service (handles boot, udev hotplug, and wake from suspend/hibernate)
 cat << EOF > "${SERVICE_PATH}"
 [Unit]
-Description=Wake ZD Ultimate Legend 2.4GHz Dongle
-After=suspend.target hibernate.target hybrid-sleep.target
+Description=Wake and Bind ZD Ultimate Legend 2.4GHz Dongle
+After=systemd-udev-trigger.service suspend.target hibernate.target hybrid-sleep.target
 
 [Service]
 Type=oneshot
@@ -147,13 +202,13 @@ ExecStartPre=${SLEEP_BIN} 1
 ExecStart=${PYTHON_BIN} ${WAKE_SCRIPT}
 
 [Install]
-WantedBy=suspend.target hibernate.target hybrid-sleep.target
+WantedBy=multi-user.target suspend.target hibernate.target hybrid-sleep.target
 EOF
 chmod 0644 "${SERVICE_PATH}"
 
-# Write udev rule
+# Write dynamic udev rule matching any USB XInput interface (ff/5d/01)
 cat << EOF > "${UDEV_RULE_PATH}"
-ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="045e", ATTR{idProduct}=="028e", TAG+="systemd", ENV{SYSTEMD_WANTS}="${SERVICE_NAME}"
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", ATTR{bInterfaceClass}=="ff", ATTR{bInterfaceSubClass}=="5d", ATTR{bInterfaceProtocol}=="01", TAG+="systemd", ENV{SYSTEMD_WANTS}="${SERVICE_NAME}"
 EOF
 chmod 0644 "${UDEV_RULE_PATH}"
 
@@ -162,6 +217,7 @@ if [[ "${DISTRO}" == "steamos" ]]; then
     mkdir -p /etc/atomic-update.conf.d
     cat << EOF > "${STEAMOS_KEEP_PATH}"
 ${SERVICE_PATH}
+/etc/systemd/system/multi-user.target.wants/${SERVICE_NAME}
 /etc/systemd/system/suspend.target.wants/${SERVICE_NAME}
 /etc/systemd/system/hibernate.target.wants/${SERVICE_NAME}
 /etc/systemd/system/hybrid-sleep.target.wants/${SERVICE_NAME}
@@ -171,9 +227,9 @@ EOF
     chmod 0644 "${STEAMOS_KEEP_PATH}"
 fi
 
-# Reload daemons and trigger once immediately
+# Reload daemons, refresh target symlinks, and trigger once immediately
 systemctl daemon-reload
-systemctl enable "${SERVICE_NAME}"
+systemctl reenable "${SERVICE_NAME}"
 udevadm control --reload-rules
 systemctl start "${SERVICE_NAME}"
 
